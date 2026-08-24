@@ -102,24 +102,30 @@ def atomic_write_jsonl(path: str | Path, rows: list[dict]) -> None:
     atomic_write_text(path, content)
 
 
-def atomic_upsert_jsonl(path: str | Path, row: dict, *, key: str) -> None:
-    """Atomically replace a keyed JSONL row or append it once."""
+def append_jsonl_durable(path: str | Path, row: dict) -> None:
+    """Append one durable JSONL record without rewriting the existing log.
+
+    A crash may leave only the final line incomplete; recovery ignores malformed
+    lines and atomically compacts/deduplicates the log in ``_truncate_lr_history``.
+    The trainer's exclusive writer lock prevents concurrent append interleaving.
+    """
     target = Path(path)
-    rows: list[dict] = []
-    if target.exists():
-        try:
-            lines = target.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
-            lines = []
-        for line in lines:
-            try:
-                existing = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(existing, dict) and existing.get(key) != row.get(key):
-                rows.append(existing)
-    rows.append(row)
-    atomic_write_jsonl(target, rows)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existed = target.exists()
+    payload = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("Unable to append JSONL record")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if not existed:
+        _fsync_dir(target.parent)
 
 
 def load_json(path: str | Path) -> Any | None:
@@ -484,6 +490,7 @@ def recover_checkpoint(
             best_content = best_path.read_text(encoding="utf-8") if best_path.exists() else skill_path.read_text(encoding="utf-8")
             recovered_runtime = {
                 "schema_version": 2,
+                "run_fingerprint": run_fingerprint or (runtime or {}).get("run_fingerprint"),
                 "last_completed_step": last_step,
                 "commit_id": record.get("commit_id"),
                 "current_skill_path": str(skill_path),
@@ -521,6 +528,7 @@ def commit_step(
     commit_id = uuid.uuid4().hex
     record = dict(step_record)
     record.update({
+        "step": step,
         "commit_id": commit_id,
         "committed_skill_hash": skill_hash(current_skill),
         "committed_best_skill_hash": skill_hash(best_skill),

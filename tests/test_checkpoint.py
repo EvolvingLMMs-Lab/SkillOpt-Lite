@@ -166,6 +166,66 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result.last_completed_step, 1)
         self.assertEqual(json.loads(runtime_path.read_text())["last_completed_step"], 1)
 
+    def test_recovered_runtime_preserves_run_fingerprint(self) -> None:
+        self.commit(1)
+        self.commit(2)
+        runtime_path = self.root / "runtime_state.json"
+        runtime = json.loads(runtime_path.read_text())
+        runtime["run_fingerprint"] = "recipe-a"
+        checkpoint.atomic_write_json(runtime_path, runtime)
+        (self.root / "skills" / "skill_v0002.md").write_text("corrupt")
+
+        result = checkpoint.recover_checkpoint(
+            str(self.root),
+            steps_per_epoch=4,
+            run_fingerprint="recipe-a",
+        )
+
+        self.assertEqual(result.last_completed_step, 1)
+        recovered = json.loads(runtime_path.read_text())
+        self.assertEqual(recovered["run_fingerprint"], "recipe-a")
+
+    def test_commit_forces_record_step_to_match_path(self) -> None:
+        checkpoint.commit_step(
+            str(self.root),
+            step=1,
+            step_record={
+                "step": 999,
+                "action": "skip_no_patches",
+                "current_score": 0.1,
+                "best_score": 0.1,
+                "best_step": 1,
+            },
+            history=self.history,
+            current_skill="skill 1",
+            best_skill="skill 1",
+            runtime_fields={
+                "current_score": 0.1,
+                "best_score": 0.1,
+                "best_step": 1,
+            },
+        )
+
+        record_path = self.root / "steps" / "step_0001" / "step_record.json"
+        record = json.loads(record_path.read_text())
+        self.assertEqual(record["step"], 1)
+        self.assertEqual(self.history[-1]["step"], 1)
+
+    def test_lr_history_append_is_compacted_and_deduplicated_on_recovery(self) -> None:
+        self.commit(1)
+        self.commit(2)
+        path = self.root / "lr_history.jsonl"
+        checkpoint.append_jsonl_durable(path, {"step": 1, "lr": 4})
+        checkpoint.append_jsonl_durable(path, {"step": 2, "lr": 3})
+        checkpoint.append_jsonl_durable(path, {"step": 2, "lr": 99})
+        with open(path, "ab") as handle:
+            handle.write(b'{"step": 3')
+
+        checkpoint.recover_checkpoint(str(self.root), steps_per_epoch=4)
+
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual(rows, [{"step": 1, "lr": 4}, {"step": 2, "lr": 3}])
+
     def test_corrupt_baseline_marker_is_discarded(self) -> None:
         (self.root / "skills").mkdir()
         checkpoint.atomic_write_text(self.root / "skills" / "skill_v0000.md", "broken")

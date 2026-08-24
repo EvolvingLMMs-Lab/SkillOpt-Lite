@@ -24,7 +24,7 @@ from collections import defaultdict
 
 from skillopt.datasets.base import BatchSpec
 from skillopt.engine.checkpoint import (
-    atomic_upsert_jsonl,
+    append_jsonl_durable,
     atomic_write_json,
     atomic_write_text,
     commit_step,
@@ -1181,14 +1181,13 @@ class ReflACTTrainer:
                         edit_budget = int(lr_decision["learning_rate"])
                         with open(os.path.join(step_dir, "lr_decision.json"), "w") as f:
                             json.dump(lr_decision, f, ensure_ascii=False, indent=2)
-                        atomic_upsert_jsonl(
+                        append_jsonl_durable(
                             os.path.join(out_root, "lr_history.jsonl"),
                             {
                                 "step": global_step,
                                 "epoch": epoch,
                                 **lr_decision,
                             },
-                            key="step",
                         )
                     else:
                         edit_budget = scheduler.step()

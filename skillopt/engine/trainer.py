@@ -23,12 +23,32 @@ import time
 from collections import defaultdict
 
 from skillopt.datasets.base import BatchSpec
+from skillopt.engine.checkpoint import (
+    atomic_upsert_jsonl,
+    atomic_write_json,
+    atomic_write_text,
+    commit_step,
+    exclusive_run_lock,
+    recover_checkpoint,
+)
 from skillopt.envs.base import EnvAdapter
 from skillopt.evaluation.gate import evaluate_gate, select_gate_score
 from skillopt.gradient.aggregate import merge_patches
-from skillopt.optimizer.meta_skill import run_meta_skill
+from skillopt.model import (
+    configure_azure_openai,
+    configure_claude_code_exec,
+    configure_codex_exec,
+    configure_qwen_chat,
+    get_token_summary,
+    set_optimizer_backend,
+    set_optimizer_deployment,
+    set_reasoning_effort,
+    set_target_backend,
+    set_target_deployment,
+)
 from skillopt.optimizer.clip import rank_and_select
 from skillopt.optimizer.lr_autonomous import decide_autonomous_learning_rate
+from skillopt.optimizer.meta_skill import run_meta_skill
 from skillopt.optimizer.rewrite import rewrite_skill_from_suggestions
 from skillopt.optimizer.scheduler import build_scheduler
 from skillopt.optimizer.skill import apply_patch_with_report
@@ -47,21 +67,7 @@ from skillopt.optimizer.update_modes import (
     payload_label,
     short_item_summary,
 )
-from skillopt.model import (
-    configure_azure_openai,
-    configure_claude_code_exec,
-    configure_codex_exec,
-    configure_qwen_chat,
-    get_token_summary,
-    reset_token_tracker,
-    set_reasoning_effort,
-    set_target_backend,
-    set_target_deployment,
-    set_optimizer_backend,
-    set_optimizer_deployment,
-)
 from skillopt.utils import compute_score, skill_hash
-
 
 # ── Patch normalization ───────────────────────────────────────────────────────
 
@@ -265,25 +271,10 @@ def _redact_cfg(cfg: dict) -> dict:
             redacted[key] = _redact_value(str(redacted[key]))
     return redacted
 
-def _load_history(out_root: str) -> list[dict]:
-    path = os.path.join(out_root, "history.json")
-    if os.path.exists(path):
-        with open(path) as f:
-            return json.load(f)
-    return []
-
-
-def _save_history(out_root: str, history: list[dict]) -> None:
-    path = os.path.join(out_root, "history.json")
-    with open(path, "w") as f:
-        json.dump(history, f, ensure_ascii=False, indent=2)
-
-
 def _save_skill(out_root: str, step: int, content: str) -> None:
     skills_dir = os.path.join(out_root, "skills")
     os.makedirs(skills_dir, exist_ok=True)
-    with open(os.path.join(skills_dir, f"skill_v{step:04d}.md"), "w") as f:
-        f.write(content)
+    atomic_write_text(os.path.join(skills_dir, f"skill_v{step:04d}.md"), content)
 
 
 def _load_skill(out_root: str, step: int) -> str:
@@ -308,22 +299,9 @@ def _load_meta_skill_content(out_root: str, epoch: int) -> str:
         return ""
 
 
-def _load_runtime_state(out_root: str) -> dict | None:
-    path = os.path.join(out_root, "runtime_state.json")
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path) as f:
-            state = json.load(f)
-        return state if isinstance(state, dict) else None
-    except Exception:
-        return None
-
-
 def _save_runtime_state(out_root: str, state: dict) -> None:
     path = os.path.join(out_root, "runtime_state.json")
-    with open(path, "w") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+    atomic_write_json(path, state)
 
 
 def _resolve_train_size(cfg: dict, dataloader) -> int:
@@ -515,6 +493,11 @@ class ReflACTTrainer:
 
     def train(self) -> dict:
         """Execute the full ReflACT training loop. Returns summary dict."""
+        with exclusive_run_lock(self.cfg["out_root"]):
+            return self._train_locked()
+
+    def _train_locked(self) -> dict:
+        """Execute training while holding the output directory writer lock."""
         cfg = self.cfg
         adapter = self.adapter
         out_root = cfg["out_root"]
@@ -709,9 +692,11 @@ class ReflACTTrainer:
         cfg["skill_update_mode"] = update_mode
         cfg["lr_control_mode"] = lr_control_mode
 
-        # Save config after deriving runtime values.
-        with open(os.path.join(out_root, "config.json"), "w") as f:
-            json.dump(_redact_cfg(cfg), f, indent=2, ensure_ascii=False)
+        run_fingerprint = skill_hash(
+            json.dumps(_redact_cfg(cfg), sort_keys=True, ensure_ascii=False, default=str)
+            + "\n"
+            + skill_hash(skill_init)
+        )
 
         train_pool_size = train_size
 
@@ -750,8 +735,23 @@ class ReflACTTrainer:
         print(f"  [config] base_seeds={base_seeds}")
 
         # ── Resume check ─────────────────────────────────────────────────
-        history = _load_history(out_root)
-        runtime_state = _load_runtime_state(out_root)
+        recovery = recover_checkpoint(
+            out_root,
+            steps_per_epoch=steps_per_epoch,
+            run_fingerprint=run_fingerprint,
+        )
+        history = recovery.history
+        runtime_state = recovery.runtime_state
+        if recovery.rolled_back:
+            print(
+                f"  [recovery] rolled back to fully committed step "
+                f"{recovery.last_completed_step}; removed={len(recovery.removed)}"
+            )
+            for removed_path in recovery.removed:
+                print(f"    [recovery] removed/pruned {removed_path}")
+        # Only publish the new config after the old checkpoint has passed
+        # fingerprint validation.
+        atomic_write_json(os.path.join(out_root, "config.json"), _redact_cfg(cfg))
         if runtime_state:
             last_step = int(runtime_state.get("last_completed_step", 0) or 0)
             current_skill_path = runtime_state.get("current_skill_path") or os.path.join(
@@ -816,21 +816,58 @@ class ReflACTTrainer:
         _save_skill(out_root, 0, skill_init)
 
         def _persist_runtime_state(last_completed_step: int) -> None:
+            atomic_write_text(os.path.join(out_root, "best_skill.md"), best_skill)
             _save_runtime_state(
                 out_root,
                 {
+                    "schema_version": 2,
+                    "run_fingerprint": run_fingerprint,
                     "last_completed_step": last_completed_step,
                     "current_skill_path": os.path.join(
                         out_root, "skills", f"skill_v{last_completed_step:04d}.md",
                     ),
+                    "current_skill_hash": skill_hash(current_skill),
                     "current_score": current_score,
                     "current_origin": current_origin,
                     "best_skill_path": os.path.join(out_root, "best_skill.md"),
+                    "best_skill_hash": skill_hash(best_skill),
                     "best_score": best_score,
                     "best_step": best_step,
                     "best_origin": best_origin,
                 },
             )
+
+        def _commit_completed_step(step_record: dict) -> None:
+            commit_step(
+                out_root,
+                step=global_step,
+                step_record=step_record,
+                history=history,
+                current_skill=current_skill,
+                best_skill=best_skill,
+                runtime_fields={
+                    "current_score": current_score,
+                    "current_skill_hash": skill_hash(current_skill),
+                    "current_origin": current_origin,
+                    "best_score": best_score,
+                    "best_skill_hash": skill_hash(best_skill),
+                    "best_step": best_step,
+                    "best_origin": best_origin,
+                    "run_fingerprint": run_fingerprint,
+                },
+            )
+
+        def _recommit_epoch_state() -> None:
+            if global_step <= 0 or not history or global_step < resume_from - 1:
+                return
+            record = dict(history[-1])
+            record["current_score"] = current_score
+            record["current_origin"] = current_origin
+            record["best_score"] = best_score
+            record["best_step"] = best_step
+            record["best_origin"] = best_origin
+            record["skill_len"] = len(current_skill)
+            _commit_completed_step(record)
 
         # ── Selection cache ──────────────────────────────────────────────
         sel_cache: dict[str, tuple[float, float]] = {}
@@ -920,6 +957,22 @@ class ReflACTTrainer:
             # Step buffer: accumulates per-step context (failure patterns +
             # rejected edits) within this epoch so optimizers see full history.
             step_buffer: list[dict] = []
+            epoch_first_step = (epoch - 1) * steps_per_epoch + 1
+            epoch_last_committed = min(resume_from - 1, epoch * steps_per_epoch)
+            for committed_step in range(epoch_first_step, epoch_last_committed + 1):
+                digest_path = os.path.join(
+                    out_root, "steps", f"step_{committed_step:04d}",
+                    "trajectory_digest.json",
+                )
+                try:
+                    with open(digest_path) as f:
+                        digest = json.load(f)
+                    if isinstance(digest, dict):
+                        step_buffer.append(digest)
+                except (OSError, json.JSONDecodeError):
+                    # Older skip records may not have a digest. Their absence
+                    # does not make the committed skill state invalid.
+                    pass
             active_meta_skill = (
                 _load_meta_skill_content(out_root, epoch - 1)
                 if cfg.get("use_meta_skill", False)
@@ -1078,12 +1131,7 @@ class ReflACTTrainer:
                     step_rec["best_step"] = best_step
                     step_rec["skill_len"] = len(current_skill)
                     step_rec["wall_time_s"] = round(time.time() - step_t0, 1)
-                    history.append(step_rec)
-                    _save_history(out_root, history)
-                    _save_skill(out_root, global_step, current_skill)
-                    _persist_runtime_state(global_step)
-                    with open(os.path.join(step_dir, "step_record.json"), "w") as f:
-                        json.dump(step_rec, f, indent=2, ensure_ascii=False)
+                    _commit_completed_step(step_rec)
                     print("    [skip] no usable patches — skill unchanged")
                     continue
 
@@ -1133,12 +1181,15 @@ class ReflACTTrainer:
                         edit_budget = int(lr_decision["learning_rate"])
                         with open(os.path.join(step_dir, "lr_decision.json"), "w") as f:
                             json.dump(lr_decision, f, ensure_ascii=False, indent=2)
-                        with open(os.path.join(out_root, "lr_history.jsonl"), "a") as f:
-                            f.write(json.dumps({
+                        atomic_upsert_jsonl(
+                            os.path.join(out_root, "lr_history.jsonl"),
+                            {
                                 "step": global_step,
                                 "epoch": epoch,
                                 **lr_decision,
-                            }, ensure_ascii=False) + "\n")
+                            },
+                            key="step",
+                        )
                     else:
                         edit_budget = scheduler.step()
                     ranked_patch = rank_and_select(
@@ -1266,12 +1317,7 @@ class ReflACTTrainer:
                     step_rec["best_step"] = best_step
                     step_rec["skill_len"] = len(current_skill)
                     step_rec["wall_time_s"] = round(time.time() - step_t0, 1)
-                    history.append(step_rec)
-                    _save_history(out_root, history)
-                    _save_skill(out_root, global_step, current_skill)
-                    _persist_runtime_state(global_step)
-                    with open(os.path.join(step_dir, "step_record.json"), "w") as f:
-                        json.dump(step_rec, f, indent=2, ensure_ascii=False)
+                    _commit_completed_step(step_rec)
                     print("    [skip] no usable rewrite generated — skill unchanged")
                     continue
                 print(
@@ -1420,14 +1466,7 @@ class ReflACTTrainer:
                 step_rec["skill_len"] = len(current_skill)
                 step_rec["wall_time_s"] = round(time.time() - step_t0, 1)
 
-                _save_skill(out_root, global_step, current_skill)
-                with open(os.path.join(out_root, "best_skill.md"), "w") as f:
-                    f.write(best_skill)
-                history.append(step_rec)
-                _save_history(out_root, history)
-                _persist_runtime_state(global_step)
-                with open(os.path.join(step_dir, "step_record.json"), "w") as f:
-                    json.dump(step_rec, f, indent=2, ensure_ascii=False)
+                _commit_completed_step(step_rec)
 
                 timing = step_rec["timing"]
                 print(
@@ -1441,6 +1480,12 @@ class ReflACTTrainer:
                     f"select={timing.get('select_s',0)}s "
                     f"evaluate={timing.get('evaluate_s',0)}s"
                 )
+
+            # Older epochs are already represented in the committed skill.
+            # Reapplying their post-processing to the latest skill can alter
+            # state during resume, so skip them entirely.
+            if epoch * steps_per_epoch < resume_from - 1:
+                continue
 
             epoch_last_step_skill = current_skill
             epoch_comparison_pairs: list[dict] | None = None
@@ -1479,17 +1524,24 @@ class ReflACTTrainer:
                         best_skill = replace_slow_update_field(
                             best_skill, slow_saved["slow_update_content"],
                         )
+                    elif slow_saved.get("action") == "inject_placeholder":
+                        current_skill = inject_empty_slow_update_field(current_skill)
+                        if best_score <= current_score:
+                            best_skill = current_skill
+                        current_origin = f"slow_update_placeholder_epoch_{epoch:02d}"
+                    _recommit_epoch_state()
                 elif epoch == 1:
                     # Epoch 1: inject empty placeholder
                     os.makedirs(slow_dir, exist_ok=True)
                     current_skill = inject_empty_slow_update_field(current_skill)
                     current_origin = f"slow_update_placeholder_epoch_{epoch:02d}"
-                    _save_skill(out_root, global_step, current_skill)
-                    with open(os.path.join(out_root, "best_skill.md"), "w") as f:
-                        f.write(best_skill if best_score > current_score else current_skill)
-                    with open(slow_done_path, "w") as f:
-                        json.dump({"action": "inject_placeholder", "epoch": epoch}, f, indent=2)
-                    _persist_runtime_state(global_step)
+                    if best_score <= current_score:
+                        best_skill = current_skill
+                    atomic_write_json(
+                        slow_done_path,
+                        {"action": "inject_placeholder", "epoch": epoch},
+                    )
+                    _recommit_epoch_state()
                     print(
                         f"\n  [SLOW UPDATE epoch {epoch}] "
                         f"injected empty placeholder"
@@ -1653,12 +1705,8 @@ class ReflACTTrainer:
                         )
 
                     # 5. Save
-                    with open(slow_done_path, "w") as f:
-                        json.dump(slow_result, f, indent=2, ensure_ascii=False)
-                    _save_skill(out_root, global_step, current_skill)
-                    with open(os.path.join(out_root, "best_skill.md"), "w") as f:
-                        f.write(best_skill)
-                    _persist_runtime_state(global_step)
+                    atomic_write_json(slow_done_path, slow_result)
+                    _recommit_epoch_state()
 
                     print(
                         f"\n  [SLOW UPDATE epoch {epoch} done] "
@@ -1675,11 +1723,10 @@ class ReflACTTrainer:
                 if os.path.exists(meta_skill_done_path):
                     print(f"\n  [META SKILL epoch {epoch}] resumed — already done")
                 elif epoch == 1:
-                    with open(meta_skill_done_path, "w") as f:
-                        json.dump(
-                            {"action": "skip_first_epoch", "epoch": epoch},
-                            f, indent=2, ensure_ascii=False,
-                        )
+                    atomic_write_json(
+                        meta_skill_done_path,
+                        {"action": "skip_first_epoch", "epoch": epoch},
+                    )
                     print(f"\n  [META SKILL epoch {epoch}] skipped — first epoch")
                 else:
                     print(
@@ -1775,13 +1822,8 @@ class ReflACTTrainer:
                         meta_skill_result["action"] = "no_content"
                         print(f"    [meta skill] no memory produced, {meta_skill_time}s")
 
-                    with open(meta_skill_done_path, "w") as f:
-                        json.dump(meta_skill_result, f, indent=2, ensure_ascii=False)
+                    atomic_write_json(meta_skill_done_path, meta_skill_result)
 
-        # ── Save best skill ──────────────────────────────────────────────
-        with open(os.path.join(out_root, "best_skill.md"), "w") as f:
-            f.write(best_skill)
-        _persist_runtime_state(global_step)
         print(
             f"\n  [done] best skill from step {best_step}, "
             f"score={best_score:.4f}"
@@ -1866,7 +1908,7 @@ class ReflACTTrainer:
 
             # Comparison
             delta_hard = (test_hard or 0) - (baseline_test_hard or 0)
-            print(f"\n  === Improvement (best vs baseline) ===")
+            print("\n  === Improvement (best vs baseline) ===")
             print(
                 f"    hard: {baseline_test_hard:.4f} -> {test_hard:.4f}  "
                 f"(delta={delta_hard:+.4f})"
@@ -1922,8 +1964,7 @@ class ReflACTTrainer:
             "total_wall_time_s": round(total_wall, 1),
             "token_summary": token_summary,
         }
-        with open(os.path.join(out_root, "summary.json"), "w") as f:
-            json.dump(summary, f, indent=2, ensure_ascii=False)
+        atomic_write_json(os.path.join(out_root, "summary.json"), summary)
 
         print(f"\n{'='*60}")
         print("  Final Summary")
